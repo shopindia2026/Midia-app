@@ -1,0 +1,659 @@
+<!doctype html>
+<!--
+=====================================================================
+ AMAN SOCIAL  -  single file social app (social.html)
+ Firebase Auth + Firestore + Storage.  No build step, no Cloud Functions.
+ Data model = your schema (User, Post, Message, Follow, Block, Like, Comment, Setting)
+ mapped to Firestore.  Firebase config is already filled in below.
+=====================================================================
+ SETUP
+ 1. Firebase Console > Authentication > Sign-in method: enable Email/Password.
+ 2. Create Firestore Database + Storage (production mode).
+ 3. Paste the FIRESTORE RULES into Firestore > Rules, the STORAGE RULES into
+    Storage > Rules, and Publish both.
+ 4. Open this file from Firebase Hosting (put it in public/ as social.html and run
+    `firebase deploy --only hosting`) or any https static host.
+    (Authentication > Settings > Authorized domains must include your domain.)
+ 5. First time a query needs an index, the app shows the error with a link.
+    Click it > Create index > wait 2-3 minutes. Needed indexes (collection posts unless noted):
+      isPrivate ASC, createdAt DESC
+      isPrivate ASC, mediaType ASC, createdAt DESC
+      authorId ASC, createdAt DESC
+      authorId ASC, isPrivate ASC, createdAt DESC
+      conversations: participants ARRAY, lastAt DESC
+
+ COLLECTIONS
+   users/{uid}            username, bio, profileImageUrl, isPrivate, createdAt   (public profile)
+   usernames/{username}   uid                                     (unique usernames)
+   settings/{uid}         email, isPrivateAccount, notificationsEnabled, theme   (only the owner can read)
+   posts/{id}             authorId, mediaUrl, mediaPath, mediaType(image|reel), caption, likeCount, isPrivate, createdAt
+   posts/{id}/likes/{uid} userId, createdAt
+   posts/{id}/comments/{id}  userId, content, createdAt
+   follows/{a_b}          followerId, followingId, status(pending|accepted), createdAt
+   blocks/{a_b}           blockerId, blockedId, createdAt
+   conversations/{a_b}    participants, lastMessage, lastSenderId, lastAt
+   conversations/{a_b}/messages/{id}  senderId, recipientId, content, createdAt
+
+ ---------------- FIRESTORE RULES ----------------
+ rules_version = '2';
+ service cloud.firestore {
+   match /databases/{database}/documents {
+     function signedIn() { return request.auth != null; }
+     function me() { return request.auth.uid; }
+     function doc(p) { return path('/databases/' + database + '/documents/' + p); }
+     function canSee(p) {
+       return p.isPrivate == false || p.authorId == me()
+         || (exists(doc('follows/' + me() + '_' + p.authorId))
+             && get(doc('follows/' + me() + '_' + p.authorId)).data.status == 'accepted');
+     }
+     function blockedEither(a, b) {
+       return exists(doc('blocks/' + a + '_' + b)) || exists(doc('blocks/' + b + '_' + a));
+     }
+
+     match /users/{id} {
+       allow read: if signedIn();
+       allow create: if signedIn() && id == me()
+         && request.resource.data.username.matches('^[a-z0-9_.]{3,20}$')
+         && request.resource.data.bio == '' && request.resource.data.profileImageUrl == ''
+         && request.resource.data.isPrivate == false
+         && request.resource.data.createdAt == request.time
+         && getAfter(doc('usernames/' + request.resource.data.username)).data.uid == me();
+       allow update: if signedIn() && id == me()
+         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bio', 'profileImageUrl', 'isPrivate'])
+         && request.resource.data.bio is string && request.resource.data.bio.size() <= 150
+         && request.resource.data.profileImageUrl is string && request.resource.data.isPrivate is bool;
+     }
+     match /usernames/{name} {
+       allow get: if true;
+       allow create: if signedIn() && name.matches('^[a-z0-9_.]{3,20}$') && request.resource.data.uid == me();
+     }
+     match /settings/{id} {
+       allow read: if signedIn() && id == me();
+       allow write: if signedIn() && id == me()
+         && request.resource.data.keys().hasOnly(['email', 'isPrivateAccount', 'notificationsEnabled', 'theme'])
+         && request.resource.data.email == request.auth.token.email
+         && request.resource.data.isPrivateAccount is bool && request.resource.data.notificationsEnabled is bool
+         && request.resource.data.theme in ['dark', 'light'];
+     }
+
+     match /posts/{pid} {
+       allow read: if signedIn() && canSee(resource.data);
+       allow create: if signedIn() && request.resource.data.authorId == me()
+         && request.resource.data.mediaType in ['image', 'reel']
+         && request.resource.data.mediaUrl is string && request.resource.data.mediaPath is string
+         && request.resource.data.caption is string && request.resource.data.caption.size() <= 2200
+         && request.resource.data.likeCount == 0 && request.resource.data.isPrivate is bool
+         && request.resource.data.createdAt == request.time;
+       allow update: if signedIn() && canSee(resource.data) && (
+           (resource.data.authorId == me()
+             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['caption', 'isPrivate'])
+             && request.resource.data.caption.size() <= 2200)
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likeCount'])
+             && ((request.resource.data.likeCount == resource.data.likeCount + 1
+                    && !exists(doc('posts/' + pid + '/likes/' + me()))
+                    && existsAfter(doc('posts/' + pid + '/likes/' + me())))
+               || (request.resource.data.likeCount == resource.data.likeCount - 1
+                    && exists(doc('posts/' + pid + '/likes/' + me()))
+                    && !existsAfter(doc('posts/' + pid + '/likes/' + me()))))));
+       allow delete: if signedIn() && resource.data.authorId == me();
+
+       match /likes/{lid} {
+         allow read: if signedIn() && canSee(get(doc('posts/' + pid)).data);
+         allow create: if signedIn() && lid == me() && request.resource.data.userId == me()
+           && request.resource.data.createdAt == request.time && canSee(get(doc('posts/' + pid)).data);
+         allow delete: if signedIn() && lid == me();
+       }
+       match /comments/{cid} {
+         allow read: if signedIn() && canSee(get(doc('posts/' + pid)).data);
+         allow create: if signedIn() && request.resource.data.userId == me()
+           && request.resource.data.content is string && request.resource.data.content.size() >= 1
+           && request.resource.data.content.size() <= 500 && request.resource.data.createdAt == request.time
+           && canSee(get(doc('posts/' + pid)).data);
+         allow delete: if signedIn() && (resource.data.userId == me() || get(doc('posts/' + pid)).data.authorId == me());
+       }
+     }
+
+     match /follows/{fid} {
+       allow read: if signedIn();
+       allow create: if signedIn() && request.resource.data.followerId == me()
+         && request.resource.data.followingId != me()
+         && fid == me() + '_' + request.resource.data.followingId
+         && request.resource.data.createdAt == request.time
+         && !blockedEither(me(), request.resource.data.followingId)
+         && request.resource.data.status == (get(doc('users/' + request.resource.data.followingId)).data.isPrivate == true ? 'pending' : 'accepted');
+       allow update: if signedIn() && resource.data.followingId == me()
+         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+         && request.resource.data.status == 'accepted';
+       allow delete: if signedIn() && (resource.data.followerId == me() || resource.data.followingId == me());
+     }
+     match /blocks/{bid} {
+       allow read: if signedIn() && (resource.data.blockerId == me() || resource.data.blockedId == me());
+       allow create: if signedIn() && request.resource.data.blockerId == me()
+         && request.resource.data.blockedId != me()
+         && bid == me() + '_' + request.resource.data.blockedId
+         && request.resource.data.createdAt == request.time;
+       allow delete: if signedIn() && resource.data.blockerId == me();
+     }
+
+     match /conversations/{cid} {
+       allow read: if signedIn() && me() in resource.data.participants;
+       allow create, update: if signedIn() && cid.split('_').size() == 2 && me() in cid.split('_')
+         && request.resource.data.participants.size() == 2
+         && request.resource.data.participants.hasAll(cid.split('_'))
+         && request.resource.data.lastMessage is string && request.resource.data.lastMessage.size() <= 200
+         && request.resource.data.lastSenderId == me() && request.resource.data.lastAt == request.time;
+       match /messages/{mid} {
+         allow read: if signedIn() && me() in cid.split('_');
+         allow create: if signedIn() && me() in cid.split('_')
+           && request.resource.data.senderId == me()
+           && request.resource.data.recipientId in cid.split('_') && request.resource.data.recipientId != me()
+           && request.resource.data.content is string && request.resource.data.content.size() >= 1
+           && request.resource.data.content.size() <= 2000 && request.resource.data.createdAt == request.time
+           && !blockedEither(me(), request.resource.data.recipientId);
+       }
+     }
+   }
+ }
+
+ ---------------- STORAGE RULES ----------------
+ rules_version = '2';
+ service firebase.storage {
+   match /b/{bucket}/o {
+     function signedIn() { return request.auth != null; }
+     match /avatars/{uid}/{file} {
+       allow read: if signedIn();
+       allow write: if signedIn() && request.auth.uid == uid
+         && request.resource.size < 5 * 1024 * 1024 && request.resource.contentType.matches('image/.*');
+       allow delete: if signedIn() && request.auth.uid == uid;
+     }
+     match /posts/{uid}/{file} {
+       allow read: if signedIn();
+       allow write: if signedIn() && request.auth.uid == uid && (
+           (request.resource.size < 10 * 1024 * 1024 && request.resource.contentType.matches('image/(jpeg|png|webp|gif)'))
+        || (request.resource.size < 200 * 1024 * 1024 && request.resource.contentType.matches('video/(mp4|webm|quicktime)')));
+       allow delete: if signedIn() && request.auth.uid == uid;
+     }
+   }
+ }
+
+ NOTES
+ - Email lives in settings/{uid} (owner-only) so other users cannot read it.
+ - Private accounts: posts carry isPrivate; only accepted followers (or the owner) can read them (enforced by rules).
+   Following a private account creates a "pending" request that the owner approves in Settings.
+ - Blocking: follow requests and messages are blocked by the rules in both directions; blocked users' posts are also hidden in the app.
+=====================================================================
+-->
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Aman Social</title>
+<meta name="theme-color" content="#0b0a0d">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='11' fill='%23ff7a50'/%3E%3Ccircle cx='20' cy='20' r='7' fill='none' stroke='%2314100c' stroke-width='3'/%3E%3C/svg%3E">
+<style>
+:root{--bg:#0b0a0d;--bg2:#121117;--panel:#17151d;--panel2:#1e1b26;--line:#2a2634;--text:#f3f0f7;--muted:#9b95a8;--accent:#ff8a3d;--accent2:#ff5e62;--ok:#3ddc97;--danger:#ff5468;--r:14px;color-scheme:dark}
+[data-theme=light]{--bg:#f6f5f8;--bg2:#ffffff;--panel:#ffffff;--panel2:#eeedf2;--line:#dcd9e3;--text:#1b1822;--muted:#6c667a;color-scheme:light}
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;min-height:100vh}
+a{color:inherit;text-decoration:none}img,video{max-width:100%;display:block}button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}
+.hidden{display:none!important}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:9px 16px;font-weight:600;min-height:40px}
+.btn:hover:not(:disabled){background:var(--panel2)}.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#1a0f08;border-color:transparent}
+.btn.danger{color:var(--danger);border-color:#5a2430}.btn.small{padding:5px 12px;min-height:32px;font-size:13.5px}
+.input{width:100%;background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:11px 13px;outline:none}
+.input:focus{border-color:var(--accent)}textarea.input{min-height:90px;resize:vertical}
+.field{display:grid;gap:5px;margin-bottom:12px}.field label{font-size:13px;color:var(--muted);font-weight:600}
+.err{color:var(--danger);font-size:13.5px;min-height:1.2em}.hint{color:var(--muted);font-size:13px}
+.logo{font-weight:800;font-size:20px}.logo b{background:linear-gradient(90deg,var(--accent),var(--accent2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.state{text-align:center;padding:44px 16px;color:var(--muted);border:1px dashed var(--line);border-radius:var(--r)}.state h3{color:var(--text);margin:0 0 6px}
+#toasts{position:fixed;left:50%;transform:translateX(-50%);bottom:84px;z-index:400;display:grid;gap:8px;width:min(440px,calc(100% - 24px))}
+.toast{background:var(--panel2);border:1px solid var(--line);border-left:4px solid var(--accent);padding:11px 14px;border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.4)}.toast.ok{border-left-color:var(--ok)}.toast.error{border-left-color:var(--danger)}
+.banner{background:#3a1018;color:#ffd6dc;padding:12px 16px;text-align:center}
+/* auth */
+#auth{min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(800px 400px at 80% -10%,rgba(255,94,98,.15),transparent 60%),radial-gradient(700px 360px at -10% 0,rgba(255,138,61,.12),transparent 60%)}
+.auth-card{width:min(400px,100%);background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:28px 24px}
+.auth-card .logo{text-align:center;font-size:28px;margin-bottom:4px}.auth-card p.sub{text-align:center;color:var(--muted);margin:0 0 18px}
+.auth-tabs{display:flex;gap:6px;margin-bottom:16px}.auth-tabs button{flex:1;padding:9px;border:0;border-radius:10px;background:var(--panel2);color:var(--muted);font-weight:700}.auth-tabs button.on{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#1a0f08}
+/* shell */
+#app{display:grid;grid-template-columns:230px minmax(0,1fr);min-height:100vh}
+.side{position:sticky;top:0;height:100vh;border-right:1px solid var(--line);padding:18px 12px;display:flex;flex-direction:column;gap:4px;background:var(--bg2)}
+.side .logo{padding:6px 12px 16px}
+.nav a,.nav button.navbtn{display:flex;align-items:center;gap:12px;padding:11px 12px;border-radius:12px;font-weight:600;color:var(--text);background:none;border:0;width:100%;text-align:left;position:relative}
+.nav a:hover,.nav button.navbtn:hover{background:var(--panel2)}.nav a.on{background:var(--panel2);box-shadow:inset 3px 0 var(--accent)}
+.nav i{font-style:normal;font-size:19px;width:24px;text-align:center}
+.badge{background:var(--accent2);color:#fff;border-radius:999px;font-size:11px;padding:1px 7px;font-weight:700}
+main#view{padding:22px 16px 90px;width:min(640px,100%);margin-inline:auto}
+main#view.wide{width:min(960px,100%)}
+.tabbar{display:none}
+@media(max-width:860px){#app{grid-template-columns:1fr}.side{display:none}
+ .tabbar{display:flex;position:fixed;bottom:0;left:0;right:0;z-index:100;background:var(--bg2);border-top:1px solid var(--line);padding:4px 4px calc(4px + env(safe-area-inset-bottom))}
+ .tabbar a{flex:1;text-align:center;padding:9px 0;font-size:21px;position:relative}.tabbar a.on{color:var(--accent)}
+ .tabbar .badge{position:absolute;top:2px;right:18%}}
+.top{display:none}
+@media(max-width:860px){.top{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg2);z-index:90}}
+/* avatar */
+.av{width:38px;height:38px;border-radius:50%;object-fit:cover;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center;color:#1a0f08;font-weight:800;flex:none;overflow:hidden}
+.av.l{width:86px;height:86px;font-size:32px}.av.s{width:30px;height:30px;font-size:13px}
+/* post */
+.post{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);margin-bottom:20px;overflow:hidden}
+.post header{display:flex;align-items:center;gap:10px;padding:10px 12px}.post header .who{font-weight:700}.post header .t{color:var(--muted);font-size:12.5px}.post header .sp{flex:1}
+.media{background:#000;display:grid;place-items:center}.media img,.media video{width:100%;max-height:78vh;object-fit:contain}
+.pactions{display:flex;gap:4px;padding:6px 8px}.pactions button{background:none;border:0;font-size:23px;padding:4px 8px;border-radius:8px}.pactions button:hover{background:var(--panel2)}.pactions .liked{color:var(--accent2)}
+.post .likes,.post .cap{padding:0 14px 8px}.post .cap a{font-weight:700}
+.cmts{border-top:1px solid var(--line);padding:10px 14px}.cm{display:flex;gap:8px;margin-bottom:8px;align-items:flex-start}.cm .b{flex:1;overflow-wrap:anywhere}.cm b{margin-right:6px}.cm button{background:none;border:0;color:var(--muted)}
+.cmform{display:flex;gap:8px;margin-top:8px}
+/* grid */
+.pgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:4px}.pgrid .it{position:relative;aspect-ratio:1;background:var(--panel2);cursor:pointer;overflow:hidden}
+.pgrid .it img,.pgrid .it video{width:100%;height:100%;object-fit:cover}.pgrid .tag{position:absolute;top:6px;right:8px;text-shadow:0 1px 3px #000;color:#fff}
+/* profile */
+.phead{display:flex;gap:22px;align-items:center;margin-bottom:14px;flex-wrap:wrap}.pstats{display:flex;gap:20px}.pstats div{text-align:center}.pstats b{display:block;font-size:18px}
+.ptabs{display:flex;border-top:1px solid var(--line);margin:16px 0 10px}.ptabs button{flex:1;padding:11px;background:none;border:0;border-top:2px solid transparent;color:var(--muted);font-weight:700}.ptabs button.on{border-top-color:var(--accent);color:var(--text)}
+.row{display:flex;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}.row .sp{flex:1;min-width:0}.row .sub{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:16px;margin-bottom:16px}.panel h2{margin:0 0 10px;font-size:17px}
+h1.title{font-size:22px;margin:0 0 16px}
+/* reels */
+.reels{height:calc(100vh - 20px);overflow-y:auto;scroll-snap-type:y mandatory;border-radius:var(--r)}
+.reel{height:calc(100vh - 20px);scroll-snap-align:start;position:relative;background:#000;display:grid;place-items:center}
+.reel.post{margin:0;border:0;border-radius:0}
+.reel video{width:100%;height:100%;object-fit:contain}.reel .ov{position:absolute;left:0;right:0;bottom:0;padding:60px 14px 18px;background:linear-gradient(transparent,rgba(0,0,0,.8));color:#fff}
+.reel .rb{position:absolute;right:10px;bottom:90px;display:grid;gap:14px}.reel .rb button{background:rgba(0,0,0,.45);color:#fff;border:0;border-radius:50%;width:46px;height:46px;font-size:21px}.reel .rb .liked{color:var(--accent2)}
+@media(max-width:860px){.reels,.reel{height:calc(100vh - 128px)}}
+/* messages */
+.bubbles{display:flex;flex-direction:column;gap:6px;height:calc(100vh - 250px);min-height:260px;overflow-y:auto;padding:10px;border:1px solid var(--line);border-radius:var(--r);background:var(--panel)}
+.bub{max-width:78%;padding:8px 12px;border-radius:16px;overflow-wrap:anywhere}.bub.me{align-self:flex-end;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#1a0f08}.bub.th{align-self:flex-start;background:var(--panel2)}
+.bub small{display:block;opacity:.65;font-size:11px;margin-top:2px}
+.sendrow{display:flex;gap:8px;margin-top:10px}
+/* modal */
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:300;display:grid;place-items:start center;padding:20px 12px;overflow-y:auto}
+.modal .mc{width:min(560px,100%);background:var(--bg);border-radius:var(--r)}.modal .mc .post{margin:0}.modal .x{position:fixed;top:10px;right:14px;background:rgba(0,0,0,.5);border:0;color:#fff;font-size:22px;width:40px;height:40px;border-radius:50%;z-index:2}
+.modal .panel{margin:0}
+.progress{height:12px;background:var(--bg2);border:1px solid var(--line);border-radius:999px;overflow:hidden;margin:10px 0 6px}.progress>div{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .2s}
+.switch{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}
+.skeleton{height:260px;border-radius:var(--r);margin-bottom:16px;background:linear-gradient(100deg,var(--panel) 30%,var(--panel2) 50%,var(--panel) 70%);background-size:300% 100%;animation:sk 1.3s linear infinite}@keyframes sk{to{background-position:-150% 0}}
+</style>
+</head>
+<body>
+<div id="cfg" class="banner hidden">Firebase is not configured. Edit the CONFIG block in this file.</div>
+
+<div id="auth" class="hidden">
+  <form class="auth-card" id="auth-form" autocomplete="on">
+    <div class="logo">Aman <b>Social</b></div>
+    <p class="sub">Share photos and reels, follow friends, chat.</p>
+    <div class="auth-tabs"><button type="button" id="tab-login" class="on">Log in</button><button type="button" id="tab-signup">Sign up</button></div>
+    <div class="field hidden" id="f-user"><label for="a-user">Username</label><input class="input" id="a-user" autocomplete="username" maxlength="20" placeholder="letters, numbers, _ and ."></div>
+    <div class="field"><label for="a-email">Email</label><input class="input" id="a-email" type="email" autocomplete="email" required></div>
+    <div class="field"><label for="a-pass">Password</label><input class="input" id="a-pass" type="password" autocomplete="current-password" minlength="6" required></div>
+    <p class="err" id="a-err" role="alert"></p>
+    <button class="btn primary" id="a-btn" style="width:100%" type="submit">Log in</button>
+    <p style="text-align:center;margin:12px 0 0"><a href="#" id="a-forgot" class="hint">Forgot password?</a></p>
+  </form>
+</div>
+
+<div id="boot" style="min-height:100vh;display:grid;place-items:center;color:var(--muted)">Loading…</div>
+<script>
+setTimeout(function () {
+  if (window.__appStarted) return;
+  var b = document.getElementById('boot'); if (!b) return;
+  b.innerHTML = '<div style="max-width:340px;padding:20px;text-align:center;line-height:1.6"><b>App start nahi ho paya.</b><br>Ye file in-app preview ya seedha file se nahi chalti (Firebase library block ho jati hai aur login ke liye https chahiye). Ise https website par host karke Chrome mein kholo, jaise Firebase Hosting par <code>social.html</code> deploy karke.</div>';
+}, 8000);
+</script>
+
+<div id="app" class="hidden">
+  <aside class="side">
+    <div class="logo">Aman <b>Social</b></div>
+    <nav class="nav" id="nav">
+      <a href="#/" data-r="feed"><i>🏠</i>Home</a>
+      <a href="#/explore" data-r="explore"><i>🔎</i>Explore</a>
+      <a href="#/reels" data-r="reels"><i>🎬</i>Reels</a>
+      <a href="#/messages" data-r="messages"><i>💬</i>Messages <span class="badge hidden" data-msgbadge></span></a>
+      <a href="#/create" data-r="create"><i>➕</i>Create</a>
+      <a href="#/me" data-r="me"><i>👤</i>Profile</a>
+      <a href="#/settings" data-r="settings"><i>⚙️</i>Settings</a>
+    </nav>
+  </aside>
+  <div>
+    <div class="top"><div class="logo">Aman <b>Social</b></div><a href="#/settings" style="font-size:22px">⚙️</a></div>
+    <main id="view"></main>
+  </div>
+  <nav class="tabbar" id="tabbar">
+    <a href="#/" data-r="feed">🏠</a><a href="#/explore" data-r="explore">🔎</a><a href="#/create" data-r="create">➕</a>
+    <a href="#/reels" data-r="reels">🎬</a><a href="#/messages" data-r="messages">💬<span class="badge hidden" data-msgbadge></span></a><a href="#/me" data-r="me">👤</a>
+  </nav>
+</div>
+<div class="modal hidden" id="modal"><button class="x" id="modal-x" aria-label="Close">✕</button><div class="mc" id="modal-c"></div></div>
+<script type="module">
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js';
+import { getFirestore, collection, doc, query, where, orderBy, limit, limitToLast, startAfter, getDocs, getDoc, setDoc, updateDoc, deleteDoc, writeBatch, increment, serverTimestamp, getCountFromServer, onSnapshot } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js';
+import { getAuth, onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, sendPasswordResetEmail } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js';
+import { getStorage, ref as sref, uploadBytesResumable, getDownloadURL, getMetadata, deleteObject } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-storage.js';
+
+// ============================== CONFIG ==============================
+const firebaseConfig = {
+  apiKey: 'AIzaSyC9tgd7aht-Wb9uP3ezYGLSx8xJVpmYhAY',
+  authDomain: 'video-save-2b906.firebaseapp.com',
+  projectId: 'video-save-2b906',
+  storageBucket: 'video-save-2b906.firebasestorage.app',
+  messagingSenderId: '425611498938',
+  appId: '1:425611498938:web:1f2d669e107b9ca60df983',
+};
+const MAX_IMAGE = 10 * 1024 * 1024, MAX_VIDEO = 200 * 1024 * 1024, MAX_REEL_SEC = 180, FEED_PER_AUTHOR = 8, FEED_SHOW = 15;
+// ====================================================================
+
+const configured = !firebaseConfig.apiKey.startsWith('YOUR_');
+let db, auth, storage;
+let initError = null;
+if (configured) { try { const app = initializeApp(firebaseConfig); db = getFirestore(app); auth = getAuth(app); storage = getStorage(app); } catch (e) { initError = e; console.error(e); } }
+
+const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const show = (el, on = true) => (typeof el === 'string' ? $(el) : el).classList.toggle('hidden', !on);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const linkify = (s) => esc(s).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline">open link</a>');
+const toDate = (t) => (t && t.toDate ? t.toDate() : t ? new Date(t) : null);
+function ago(t) { const d = toDate(t); if (!d) return ''; const s = Math.floor((Date.now() - d) / 1000); if (s < 60) return 'now'; for (const [n, v] of [['y', 31536000], ['mo', 2592000], ['w', 604800], ['d', 86400], ['h', 3600], ['m', 60]]) if (s >= v) return Math.floor(s / v) + n; return 'now'; }
+const clock = (t) => { const d = toDate(t); return d ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''; };
+const sizeMB = (b) => (b / 1048576).toFixed(b > 10485760 ? 0 : 1) + ' MB';
+function errText(e) { const c = String((e && e.code) || ''); if (c.includes('permission-denied')) return 'Not allowed (check that the Firestore/Storage rules are published).'; if (c.includes('unavailable') || c.includes('network')) return 'Network problem. Check your connection.'; return (e && e.message) || 'Something went wrong.'; }
+function toast(m, t = 'info') { let b = $('#toasts'); if (!b) { b = document.createElement('div'); b.id = 'toasts'; document.body.appendChild(b); } const e = document.createElement('div'); e.className = 'toast ' + t; e.textContent = m; b.appendChild(e); setTimeout(() => e.remove(), 4500); }
+const avatar = (u, cls = '') => u && u.profileImageUrl ? `<img class="av ${cls}" src="${esc(u.profileImageUrl)}" alt="" loading="lazy">` : `<div class="av ${cls}">${esc(((u && u.username) || '?')[0].toUpperCase())}</div>`;
+
+// ----------------------------------------------------------------- state
+const S = { uid: null, me: null, settings: { isPrivateAccount: false, notificationsEnabled: false, theme: 'dark' }, following: new Set(), pending: new Set(), blocked: new Set(), blockedBy: new Set(), convs: [], convFirst: true, unsubConv: null, onConvs: null };
+const userCache = new Map();
+const getUser = (id) => { if (!userCache.has(id)) userCache.set(id, getDoc(doc(db, 'users', id)).then((s) => (s.exists() ? { id, ...s.data() } : { id, username: 'unknown' })).catch(() => ({ id, username: 'unknown' }))); return userCache.get(id); };
+const convId = (a, b) => [a, b].sort().join('_');
+const hidden = (id) => S.blocked.has(id) || S.blockedBy.has(id);
+const applyTheme = () => document.documentElement.setAttribute('data-theme', S.settings.theme === 'light' ? 'light' : 'dark');
+
+// ------------------------------------------------------------------ auth
+let mode = 'login', signingUp = false;
+function setMode(m) { mode = m; $('#tab-login').classList.toggle('on', m === 'login'); $('#tab-signup').classList.toggle('on', m === 'signup'); show('#f-user', m === 'signup'); $('#a-btn').textContent = m === 'login' ? 'Log in' : 'Create account'; $('#a-pass').autocomplete = m === 'login' ? 'current-password' : 'new-password'; $('#a-err').textContent = ''; }
+$('#tab-login').onclick = () => setMode('login'); $('#tab-signup').onclick = () => setMode('signup');
+$('#a-forgot').onclick = async (e) => { e.preventDefault(); const em = $('#a-email').value.trim(); if (!em) { $('#a-err').textContent = 'Enter your email first.'; return; } try { await sendPasswordResetEmail(auth, em); toast('Password reset email sent (check spam too).', 'ok'); } catch (x) { $('#a-err').textContent = 'Could not send reset email.'; } };
+$('#auth-form').addEventListener('submit', async (e) => {
+  e.preventDefault(); const btn = $('#a-btn'), err = $('#a-err'); err.textContent = ''; btn.disabled = true;
+  const email = $('#a-email').value.trim(), pass = $('#a-pass').value;
+  try {
+    if (mode === 'login') { await signInWithEmailAndPassword(auth, email, pass); }
+    else {
+      const name = $('#a-user').value.trim().toLowerCase();
+      if (!/^[a-z0-9_.]{3,20}$/.test(name)) throw Object.assign(new Error('Username: 3-20 characters, letters, numbers, _ or . only.'), { local: 1 });
+      if ((await getDoc(doc(db, 'usernames', name))).exists()) throw Object.assign(new Error('That username is taken.'), { local: 1 });
+      signingUp = true;
+      const cred = await createUserWithEmailAndPassword(auth, email, pass), uid = cred.user.uid;
+      try {
+        const b = writeBatch(db);
+        b.set(doc(db, 'usernames', name), { uid });
+        b.set(doc(db, 'users', uid), { username: name, bio: '', profileImageUrl: '', isPrivate: false, createdAt: serverTimestamp() });
+        b.set(doc(db, 'settings', uid), { email, isPrivateAccount: false, notificationsEnabled: false, theme: 'dark' });
+        await b.commit();
+      } catch (x) { await cred.user.delete().catch(() => {}); throw x; }
+      signingUp = false; boot(auth.currentUser);
+    }
+  } catch (x) {
+    signingUp = false; const c = String(x.code || '');
+    err.textContent = x.local ? x.message : c.includes('email-already') ? 'This email is already registered. Log in instead.' : c.includes('weak-password') ? 'Password must be at least 6 characters.' : c.includes('invalid-email') ? 'Invalid email.' : c.includes('invalid-credential') || c.includes('wrong-password') || c.includes('user-not-found') ? 'Incorrect email or password.' : c.includes('too-many') ? 'Too many attempts. Try again later.' : c.includes('operation-not-allowed') ? 'Enable Email/Password sign-in in Firebase Authentication.' : errText(x);
+  } finally { btn.disabled = false; }
+});
+
+async function boot(user) {
+  if (!user) { cleanupView(); if (S.unsubConv) { S.unsubConv(); S.unsubConv = null; } Object.assign(S, { uid: null, me: null, convs: [], convFirst: true }); userCache.clear(); show('#boot', false); show('#app', false); show('#auth'); return; }
+  try {
+    const me = await getDoc(doc(db, 'users', user.uid));
+    if (!me.exists()) throw new Error('Profile not found. Sign out and sign up again.');
+    S.uid = user.uid; S.me = { id: user.uid, ...me.data() };
+    const [f, b1, b2, st] = await Promise.all([
+      getDocs(query(collection(db, 'follows'), where('followerId', '==', S.uid))),
+      getDocs(query(collection(db, 'blocks'), where('blockerId', '==', S.uid))),
+      getDocs(query(collection(db, 'blocks'), where('blockedId', '==', S.uid))),
+      getDoc(doc(db, 'settings', S.uid)),
+    ]);
+    S.following = new Set(); S.pending = new Set();
+    f.forEach((d) => { const x = d.data(); (x.status === 'accepted' ? S.following : S.pending).add(x.followingId); });
+    S.blocked = new Set(b1.docs.map((d) => d.data().blockedId)); S.blockedBy = new Set(b2.docs.map((d) => d.data().blockerId));
+    if (st.exists()) S.settings = { ...S.settings, ...st.data() };
+    applyTheme(); startConvs();
+    show('#boot', false); show('#auth', false); show('#app'); route();
+  } catch (e) { console.error(e); show('#boot', false); show('#auth'); $('#a-err').innerHTML = linkify(errText(e)); await signOut(auth).catch(() => {}); }
+}
+if (!configured) { window.__appStarted = true; show('#cfg'); show('#boot', false); show('#auth'); }
+else if (initError) { window.__appStarted = true; $('#boot').innerHTML = '<div style="max-width:340px;padding:20px;text-align:center;line-height:1.6"><b>Firebase start nahi hua.</b><br>' + esc(initError.message) + '<br>Is page ko https website par host karke Chrome mein kholo.</div>'; }
+else onAuthStateChanged(auth, (u) => { window.__appStarted = true; if (!signingUp) boot(u); }, (e) => { window.__appStarted = true; $('#boot').innerHTML = '<div style="padding:20px;text-align:center">Login system start nahi hua: ' + esc(e.message) + '</div>'; });
+
+// ----------------------------------------------------- conversations (badge + notifications)
+const seenKey = () => 'seen_' + S.uid;
+const seenMap = () => { try { return JSON.parse(localStorage.getItem(seenKey()) || '{}'); } catch (_) { return {}; } };
+const isUnread = (c) => { const t = toDate(c.lastAt); return c.lastSenderId !== S.uid && t && t.getTime() > (seenMap()[c.id] || 0); };
+function markSeen(cid) { const m = seenMap(); m[cid] = Date.now() + 2000; try { localStorage.setItem(seenKey(), JSON.stringify(m)); } catch (_) {} updateBadge(); }
+function updateBadge() { const n = S.convs.filter(isUnread).length; $$('[data-msgbadge]').forEach((b) => { b.textContent = n; show(b, n > 0); }); }
+function startConvs() {
+  if (S.unsubConv) S.unsubConv(); S.convFirst = true;
+  S.unsubConv = onSnapshot(query(collection(db, 'conversations'), where('participants', 'array-contains', S.uid), orderBy('lastAt', 'desc'), limit(40)), async (snap) => {
+    S.convs = snap.docs.map((d) => ({ id: d.id, ...d.data() })); updateBadge();
+    if (!S.convFirst && S.settings.notificationsEnabled && document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+      for (const ch of snap.docChanges()) { const c = ch.doc.data(); if (ch.type !== 'removed' && c.lastSenderId !== S.uid && !ch.doc.metadata.hasPendingWrites) { const u = await getUser(c.lastSenderId); try { new Notification(u.username, { body: c.lastMessage }); } catch (_) {} } }
+    }
+    S.convFirst = false; if (S.onConvs) S.onConvs();
+  }, (e) => console.warn('conversations listener', e.message));
+}
+
+// ------------------------------------------------------------------ router
+let rt = 0, cleanups = [];
+function cleanupView() { cleanups.forEach((f) => { try { f(); } catch (_) {} }); cleanups = []; S.onConvs = null; $$('#view video').forEach((v) => v.pause()); }
+function setActive(r) { $$('[data-r]').forEach((a) => a.classList.toggle('on', a.dataset.r === r)); }
+async function route() {
+  if (!S.uid) return; const my = ++rt, alive = () => my === rt; cleanupView(); closeModal();
+  const h = location.hash || '#/', v = $('#view'); v.className = ''; v.innerHTML = '<div class="skeleton"></div>'; window.scrollTo(0, 0);
+  try {
+    let m;
+    if (h === '#/' || h === '') { setActive('feed'); await viewFeed(alive); }
+    else if (h === '#/explore') { setActive('explore'); v.classList.add('wide'); await viewExplore(alive); }
+    else if (h === '#/reels') { setActive('reels'); await viewReels(alive); }
+    else if (h === '#/create') { setActive('create'); viewCreate(); }
+    else if (h === '#/messages') { setActive('messages'); viewConvList(alive); }
+    else if ((m = h.match(/^#\/messages\/([a-z0-9_.]+)$/))) { setActive('messages'); await viewThread(m[1], alive); }
+    else if (h === '#/me') { setActive('me'); await viewProfile(S.me.username, alive); }
+    else if ((m = h.match(/^#\/u\/([a-z0-9_.]+)$/))) { setActive(m[1] === S.me.username ? 'me' : ''); await viewProfile(m[1], alive); }
+    else if (h === '#/settings') { setActive('settings'); await viewSettings(alive); }
+    else if ((m = h.match(/^#\/post\/([A-Za-z0-9]{20})$/))) { setActive('feed'); await viewFeed(alive); if (alive()) openPostModal(m[1]); }
+    else { location.hash = '#/'; }
+  } catch (e) { if (!alive()) return; console.error(e); v.innerHTML = `<div class="state"><h3>Could not load</h3><p>${linkify(errText(e))}</p><p><button class="btn" onclick="location.reload()">Reload</button></p></div>`; }
+}
+window.addEventListener('hashchange', route);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+
+// ----------------------------------------------------------------- modal
+function openModal(html) { $('#modal-c').innerHTML = html; show('#modal'); document.body.style.overflow = 'hidden'; }
+function closeModal() { if ($('#modal').classList.contains('hidden')) return; $$('#modal-c video').forEach((v) => v.pause()); show('#modal', false); $('#modal-c').innerHTML = ''; document.body.style.overflow = ''; }
+$('#modal-x').onclick = closeModal; $('#modal').addEventListener('mousedown', (e) => { if (e.target.id === 'modal') closeModal(); });
+
+// ------------------------------------------------------------------ posts
+async function likedSet(ids) { const out = new Set(); await Promise.all(ids.map(async (id) => { try { if ((await getDoc(doc(db, 'posts', id, 'likes', S.uid))).exists()) out.add(id); } catch (_) {} })); return out; }
+function postHtml(p, a, liked) {
+  const media = p.mediaType === 'image' ? `<img src="${esc(p.mediaUrl)}" alt="" loading="lazy">` : `<video src="${esc(p.mediaUrl)}" controls playsinline preload="metadata" loop></video>`;
+  return `<article class="post" data-id="${p.id}" data-author="${p.authorId}"><header><a href="#/u/${esc(a.username)}">${avatar(a, 's')}</a><a class="who" href="#/u/${esc(a.username)}">${esc(a.username)}</a><span class="t">· ${ago(p.createdAt)}${p.mediaType === 'reel' ? ' · reel' : ''}${p.isPrivate ? ' · 🔒' : ''}</span><span class="sp"></span>${p.authorId === S.uid ? '<button class="btn small danger" data-act="del">Delete</button>' : ''}</header><div class="media">${media}</div><div class="pactions"><button data-act="like" class="${liked ? 'liked' : ''}" aria-label="Like">${liked ? '♥' : '♡'}</button><button data-act="cmt" aria-label="Comments">💬</button><button data-act="share" aria-label="Share">↗</button></div><div class="likes"><b data-likes>${p.likeCount || 0}</b> likes</div>${p.caption ? `<p class="cap"><a href="#/u/${esc(a.username)}">${esc(a.username)}</a> ${esc(p.caption)}</p>` : ''}<div class="cmts hidden"></div></article>`;
+}
+async function renderPosts(box, posts, append = false) {
+  posts = posts.filter((p) => !hidden(p.authorId)); const liked = await likedSet(posts.map((p) => p.id)); const authors = await Promise.all(posts.map((p) => getUser(p.authorId)));
+  const html = posts.map((p, i) => postHtml(p, authors[i], liked.has(p.id))).join(''); if (append) box.insertAdjacentHTML('beforeend', html); else box.innerHTML = html;
+}
+async function toggleLike(card, btnOverride) {
+  const id = card.dataset.id, btn = btnOverride || $('[data-act=like]', card), liked = btn.classList.contains('liked'), b = writeBatch(db), lr = doc(db, 'posts', id, 'likes', S.uid), pr = doc(db, 'posts', id);
+  if (liked) { b.delete(lr); b.update(pr, { likeCount: increment(-1) }); } else { b.set(lr, { userId: S.uid, createdAt: serverTimestamp() }); b.update(pr, { likeCount: increment(1) }); }
+  const cnt = $('[data-likes]', card); const set = (l) => { btn.classList.toggle('liked', l); btn.textContent = l ? '♥' : '♡'; if (cnt) cnt.textContent = Math.max(0, +cnt.textContent + (l ? 1 : -1)); };
+  set(!liked);
+  try { await b.commit(); } catch (e) { set(liked); toast(errText(e), 'error'); }
+}
+async function loadComments(card) {
+  const id = card.dataset.id, box = $('.cmts', card), isMine = card.dataset.author === S.uid; box.innerHTML = '<p class="hint">Loading…</p>';
+  try {
+    const s = await getDocs(query(collection(db, 'posts', id, 'comments'), orderBy('createdAt', 'asc'), limit(100)));
+    const items = s.docs.map((d) => ({ id: d.id, ...d.data() })).filter((c) => !hidden(c.userId)), us = await Promise.all(items.map((c) => getUser(c.userId)));
+    box.innerHTML = (items.length ? items.map((c, i) => `<div class="cm" data-cid="${c.id}"><a href="#/u/${esc(us[i].username)}">${avatar(us[i], 's')}</a><div class="b"><b>${esc(us[i].username)}</b>${esc(c.content)}</div>${c.userId === S.uid || isMine ? '<button data-act="delcm" aria-label="Delete comment">✕</button>' : ''}</div>`).join('') : '<p class="hint">No comments yet.</p>') + '<form class="cmform"><input class="input" maxlength="500" placeholder="Add a comment…" required><button class="btn primary small" type="submit">Post</button></form>';
+  } catch (e) { box.innerHTML = `<p class="err">${linkify(errText(e))}</p>`; }
+}
+async function postAction(e) {
+  const b = e.target.closest('[data-act]'); if (!b) return; const card = b.closest('.post'); if (!card) return; const id = card.dataset.id;
+  if (b.dataset.act === 'like') toggleLike(card);
+  else if (b.dataset.act === 'cmt') { const box = $('.cmts', card); const open = box.classList.contains('hidden'); show(box, open); if (open) loadComments(card); }
+  else if (b.dataset.act === 'share') { const u = `${location.origin}${location.pathname}#/post/${id}`; if (navigator.share) { try { await navigator.share({ url: u, title: 'Aman Social' }); return; } catch (x) { if (x.name === 'AbortError') return; } } try { await navigator.clipboard.writeText(u); toast('Link copied.', 'ok'); } catch (_) { prompt('Copy link:', u); } }
+  else if (b.dataset.act === 'del') {
+    if (!confirm('Delete this post permanently?')) return;
+    try { const p = (await getDoc(doc(db, 'posts', id))).data(); await deleteDoc(doc(db, 'posts', id)); if (p && p.mediaPath) deleteObject(sref(storage, p.mediaPath)).catch(() => {}); card.remove(); toast('Post deleted.', 'ok'); closeModal(); } catch (x) { toast(errText(x), 'error'); }
+  } else if (b.dataset.act === 'delcm') { try { await deleteDoc(doc(db, 'posts', id, 'comments', b.closest('.cm').dataset.cid)); b.closest('.cm').remove(); } catch (x) { toast(errText(x), 'error'); } }
+}
+document.addEventListener('click', postAction);
+document.addEventListener('submit', async (e) => {
+  const f = e.target.closest('.cmform'); if (!f) return; e.preventDefault(); const card = f.closest('.post'), inp = $('input', f), text = inp.value.trim(); if (!text) return; inp.disabled = true;
+  try { await setDoc(doc(collection(db, 'posts', card.dataset.id, 'comments')), { userId: S.uid, content: text, createdAt: serverTimestamp() }); await loadComments(card); } catch (x) { toast(errText(x), 'error'); inp.disabled = false; }
+});
+async function openPostModal(id) {
+  openModal('<div class="skeleton"></div>');
+  try { const s = await getDoc(doc(db, 'posts', id)); if (!s.exists()) throw new Error('Post not found.'); const p = { id, ...s.data() }, a = await getUser(p.authorId), liked = await likedSet([id]); $('#modal-c').innerHTML = postHtml(p, a, liked.has(id)); }
+  catch (e) { $('#modal-c').innerHTML = `<div class="panel"><p>${linkify(String(e.code || '').includes('permission') ? 'This post is private or not available.' : errText(e))}</p></div>`; }
+}
+document.addEventListener('click', (e) => { const it = e.target.closest('[data-open]'); if (it) openPostModal(it.dataset.open); });
+
+// ------------------------------------------------------------------- feed
+async function viewFeed(alive) {
+  const v = $('#view'), ids = [S.uid, ...[...S.following].filter((i) => !hidden(i))].slice(0, 30); let cursor = null, done = false, all = [];
+  v.innerHTML = '<h1 class="title">Home</h1><div id="posts"></div><div id="more" style="text-align:center"></div>';
+  async function load() {
+    const res = await Promise.all(ids.map((id) => { const c = [where('authorId', '==', id)]; if (cursor) c.push(where('createdAt', '<', cursor)); return getDocs(query(collection(db, 'posts'), ...c, orderBy('createdAt', 'desc'), limit(FEED_PER_AUTHOR))); }));
+    if (!alive()) return; all = res.flatMap((s) => s.docs.map((d) => ({ id: d.id, ...d.data() }))).filter((p) => p.createdAt).sort((a, b) => b.createdAt.toMillis() - a.createdAt.toMillis());
+    const page = all.slice(0, FEED_SHOW); if (page.length) cursor = page[page.length - 1].createdAt; done = all.length <= FEED_SHOW && res.every((s) => s.docs.length < FEED_PER_AUTHOR);
+    return page;
+  }
+  const first = await load(); if (!alive()) return;
+  if (!first.length) { $('#posts').innerHTML = '<div class="state"><h3>Your feed is empty</h3><p>Follow people from Explore, or create your first post.</p><p><a class="btn primary" href="#/explore">Explore</a> <a class="btn" href="#/create">Create post</a></p></div>'; return; }
+  await renderPosts($('#posts'), first); if (!alive()) return;
+  const more = $('#more'); const upd = () => { more.innerHTML = done ? '<p class="hint">You are all caught up.</p>' : '<button class="btn" id="lm">Load more</button>'; const b = $('#lm'); if (b) b.onclick = async () => { b.disabled = true; try { const nx = await load(); if (!alive()) return; await renderPosts($('#posts'), nx, true); upd(); } catch (e) { toast(errText(e), 'error'); b.disabled = false; } }; }; upd();
+}
+
+// ---------------------------------------------------------------- explore
+async function viewExplore(alive) {
+  const v = $('#view'); let last = null, done = false;
+  v.innerHTML = '<h1 class="title">Explore</h1><input class="input" id="usearch" placeholder="Search people by username…" autocomplete="off"><div id="ures"></div><div class="pgrid" id="grid" style="margin-top:14px"></div><div id="more" style="text-align:center;margin-top:14px"></div>';
+  let tm; $('#usearch').addEventListener('input', (e) => { clearTimeout(tm); tm = setTimeout(async () => { const q = e.target.value.trim().toLowerCase().replace(/^@/, ''); if (!q) { $('#ures').innerHTML = ''; return; } try { const s = await getDocs(query(collection(db, 'users'), where('username', '>=', q), where('username', '<=', q + '\uf8ff'), orderBy('username'), limit(10))); const us = s.docs.map((d) => ({ id: d.id, ...d.data() })).filter((u) => !hidden(u.id)); $('#ures').innerHTML = us.length ? us.map((u) => `<a class="row" href="#/u/${esc(u.username)}">${avatar(u)}<div class="sp"><b>${esc(u.username)}</b><div class="sub">${esc(u.bio || '')}</div></div></a>`).join('') : '<p class="hint" style="margin-top:10px">No users found.</p>'; } catch (x) { $('#ures').innerHTML = `<p class="err">${linkify(errText(x))}</p>`; } }, 300); });
+  async function load() { const c = [where('isPrivate', '==', false), orderBy('createdAt', 'desc')]; if (last) c.push(startAfter(last)); c.push(limit(24)); const s = await getDocs(query(collection(db, 'posts'), ...c)); if (!alive()) return; if (s.docs.length < 24) done = true; if (s.docs.length) last = s.docs[s.docs.length - 1]; const ps = s.docs.map((d) => ({ id: d.id, ...d.data() })).filter((p) => !hidden(p.authorId)); $('#grid').insertAdjacentHTML('beforeend', ps.map(gridItem).join('')); if (!ps.length && done && !$('#grid').children.length) $('#grid').outerHTML = '<div class="state"><h3>Nothing to explore yet</h3><p>Public posts will show up here.</p></div>'; const m = $('#more'); if (!m) return; m.innerHTML = done ? '' : '<button class="btn" id="lm">Load more</button>'; const b = $('#lm'); if (b) b.onclick = async () => { b.disabled = true; try { await load(); } catch (e) { toast(errText(e), 'error'); } }; }
+  await load();
+}
+const gridItem = (p) => `<div class="it" data-open="${p.id}">${p.mediaType === 'image' ? `<img src="${esc(p.mediaUrl)}" alt="" loading="lazy">` : `<video src="${esc(p.mediaUrl)}#t=0.1" preload="metadata" muted playsinline></video><span class="tag">▶</span>`}</div>`;
+
+// ------------------------------------------------------------------ reels
+async function viewReels(alive) {
+  const v = $('#view'); let last = null, done = false, muted = true;
+  v.innerHTML = '<div class="reels" id="reels"></div>'; const box = $('#reels');
+  const io = new IntersectionObserver((es) => es.forEach((en) => { const vid = $('video', en.target); if (!vid) return; if (en.isIntersecting && en.intersectionRatio > 0.6) { vid.muted = muted; vid.play().catch(() => {}); } else vid.pause(); }), { root: box, threshold: [0, 0.6, 1] }); cleanups.push(() => io.disconnect());
+  async function load() {
+    const c = [where('isPrivate', '==', false), where('mediaType', '==', 'reel'), orderBy('createdAt', 'desc')]; if (last) c.push(startAfter(last)); c.push(limit(8));
+    const s = await getDocs(query(collection(db, 'posts'), ...c)); if (!alive()) return; if (s.docs.length < 8) done = true; if (s.docs.length) last = s.docs[s.docs.length - 1];
+    const ps = s.docs.map((d) => ({ id: d.id, ...d.data() })).filter((p) => !hidden(p.authorId)), liked = await likedSet(ps.map((p) => p.id)), us = await Promise.all(ps.map((p) => getUser(p.authorId)));
+    box.querySelector('.rmore')?.remove();
+    ps.forEach((p, i) => { const el = document.createElement('div'); el.className = 'reel post'; el.dataset.id = p.id; el.dataset.author = p.authorId; el.innerHTML = `<video src="${esc(p.mediaUrl)}" playsinline loop preload="metadata" muted></video><div class="rb"><button data-act="like" class="${liked.has(p.id) ? 'liked' : ''}">${liked.has(p.id) ? '♥' : '♡'}</button><span style="color:#fff;text-align:center;font-size:12px;margin-top:-10px" data-likes>${p.likeCount || 0}</span><button data-open="${p.id}" aria-label="Comments">💬</button><button data-act="share">↗</button><button data-mute>${muted ? '🔇' : '🔊'}</button></div><div class="ov"><a href="#/u/${esc(us[i].username)}" style="display:flex;gap:8px;align-items:center;font-weight:700">${avatar(us[i], 's')}${esc(us[i].username)}</a><p style="margin:6px 0 0">${esc(p.caption || '')}</p></div>`; box.appendChild(el); io.observe(el); $('video', el).addEventListener('click', (ev) => { const vd = ev.target; vd.paused ? vd.play() : vd.pause(); }); });
+    if (!box.children.length) box.outerHTML = '<div class="state"><h3>No reels yet</h3><p>Upload a short video from Create to see it here.</p></div>';
+    else if (!done) { const m = document.createElement('div'); m.className = 'reel rmore'; m.innerHTML = '<button class="btn" id="lm">Load more reels</button>'; box.appendChild(m); $('#lm').onclick = async () => { $('#lm').disabled = true; try { await load(); } catch (e) { toast(errText(e), 'error'); } }; }
+  }
+  box.addEventListener('click', (e) => { const mb = e.target.closest('[data-mute]'); if (!mb) return; muted = !muted; $$('video', box).forEach((x) => (x.muted = muted)); $$('[data-mute]', box).forEach((x) => (x.textContent = muted ? '🔇' : '🔊')); });
+  await load();
+}
+
+// ----------------------------------------------------------------- create
+function viewCreate() {
+  const v = $('#view'); let file = null, task = null, busy = false;
+  v.innerHTML = `<h1 class="title">Create</h1><div class="panel"><div class="field"><label>Photo or reel (video up to ${MAX_REEL_SEC / 60} min)</label><input type="file" id="cf" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"></div><div id="prev" style="margin-bottom:12px"></div><div class="field"><label>Caption</label><textarea class="input" id="cc" maxlength="2200" placeholder="Write a caption…"></textarea></div><div id="cprog" class="hidden"><div class="hint" id="cstat">Uploading…</div><div class="progress"><div id="cbar"></div></div></div><p class="err" id="cerr"></p><button class="btn primary" id="cgo" disabled>Share</button> <button class="btn danger hidden" id="ccancel">Cancel</button></div>`;
+  $('#cf').onchange = async (e) => {
+    const f = e.target.files[0]; $('#cerr').textContent = ''; file = null; $('#cgo').disabled = true; $('#prev').innerHTML = ''; if (!f) return;
+    const img = /^image\/(jpeg|png|webp|gif)$/.test(f.type), vid = /^video\/(mp4|webm|quicktime)$/.test(f.type);
+    if (!img && !vid) { $('#cerr').textContent = 'Unsupported file. Use JPG, PNG, WebP, GIF, MP4, WebM or MOV.'; return; }
+    if (vid) { if (f.size > MAX_VIDEO) { $('#cerr').textContent = `Video is ${sizeMB(f.size)}. Max is 200 MB.`; return; } const d = await videoDuration(f); if (d > MAX_REEL_SEC) { $('#cerr').textContent = `Reel is ${Math.round(d)}s long. Max is ${MAX_REEL_SEC}s.`; return; } file = { blob: f, type: 'reel', ext: f.type === 'video/webm' ? 'webm' : f.type === 'video/quicktime' ? 'mov' : 'mp4', mime: f.type }; $('#prev').innerHTML = `<video src="${URL.createObjectURL(f)}" controls playsinline style="max-height:360px;margin:auto;border-radius:12px"></video>`; }
+    else { const blob = await resizeImage(f); if (blob.size > MAX_IMAGE) { $('#cerr').textContent = 'Image is too large (max 10 MB).'; return; } file = { blob, type: 'image', ext: blob.type === 'image/gif' ? 'gif' : blob.type === 'image/png' ? 'png' : blob.type === 'image/webp' ? 'webp' : 'jpg', mime: blob.type || 'image/jpeg' }; $('#prev').innerHTML = `<img src="${URL.createObjectURL(blob)}" style="max-height:360px;margin:auto;border-radius:12px" alt="">`; }
+    $('#cgo').disabled = false;
+  };
+  $('#ccancel').onclick = () => { if (task) task.cancel(); };
+  $('#cgo').onclick = async () => {
+    if (!file || busy) return; busy = true; $('#cgo').disabled = true; $('#cf').disabled = true; $('#cerr').textContent = ''; show('#cprog'); show('#ccancel');
+    const id = doc(collection(db, 'posts')).id, path = `posts/${S.uid}/${id}.${file.ext}`, r = sref(storage, path), caption = $('#cc').value.trim();
+    const before = (e) => { e.preventDefault(); e.returnValue = ''; }; addEventListener('beforeunload', before);
+    try {
+      const url = await new Promise((res, rej) => { task = uploadBytesResumable(r, file.blob, { contentType: file.mime, cacheControl: 'public,max-age=31536000' }); task.on('state_changed', (s) => { const p = (s.bytesTransferred / s.totalBytes) * 100; $('#cbar').style.width = p + '%'; $('#cstat').textContent = `Uploading… ${p.toFixed(0)}% (${sizeMB(s.bytesTransferred)} of ${sizeMB(s.totalBytes)})`; }, rej, async () => { try { res(await getDownloadURL(r)); } catch (x) { rej(x); } }); });
+      $('#cstat').textContent = 'Verifying…'; const meta = await getMetadata(r); if (Number(meta.size) !== file.blob.size) throw new Error('Upload verification failed. Please retry.');
+      await setDoc(doc(db, 'posts', id), { authorId: S.uid, mediaUrl: url, mediaPath: path, mediaType: file.type, caption, likeCount: 0, isPrivate: !!S.me.isPrivate, createdAt: serverTimestamp() });
+      toast('Posted!', 'ok'); removeEventListener('beforeunload', before); location.hash = '#/me'; return;
+    } catch (e) { const c = String(e.code || ''); if (c !== 'storage/canceled') $('#cerr').innerHTML = linkify(c === 'storage/unauthorized' ? 'Not allowed. Publish the Storage rules and make sure you are logged in.' : errText(e)) + ' You can press Share to retry.'; else toast('Upload cancelled.'); deleteObject(r).catch(() => {}); }
+    removeEventListener('beforeunload', before); busy = false; task = null; $('#cgo').disabled = false; $('#cf').disabled = false; show('#ccancel', false); show('#cprog', false);
+  };
+}
+function videoDuration(f) { return new Promise((res) => { const u = URL.createObjectURL(f), v = document.createElement('video'); v.preload = 'metadata'; v.muted = true; const fin = (d) => { URL.revokeObjectURL(u); res(d); }; v.onloadedmetadata = () => fin(isFinite(v.duration) ? v.duration : 0); v.onerror = () => fin(0); setTimeout(() => fin(0), 15000); v.src = u; }); }
+async function resizeImage(f, max = 1600) { if (f.type === 'image/gif') return f; try { const bmp = await createImageBitmap(f), s = Math.min(1, max / Math.max(bmp.width, bmp.height)), c = document.createElement('canvas'); c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s); c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); return (await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.86))) || f; } catch (_) { return f; } }
+
+// ---------------------------------------------------------------- profile
+const countQ = async (q) => (await getCountFromServer(q)).data().count;
+async function viewProfile(username, alive) {
+  const v = $('#view'); v.classList.add('wide');
+  const un = await getDoc(doc(db, 'usernames', username)); if (!alive()) return; if (!un.exists()) { v.innerHTML = '<div class="state"><h3>User not found</h3></div>'; return; }
+  const uid = un.data().uid, u = await getUser(uid), self = uid === S.uid; if (!alive()) return;
+  if (S.blockedBy.has(uid)) { v.innerHTML = '<div class="state"><h3>User not available</h3></div>'; return; }
+  const iBlock = S.blocked.has(uid); let state = self ? 'self' : S.following.has(uid) ? 'accepted' : S.pending.has(uid) ? 'pending' : 'none';
+  const [nPosts, nFers, nFing] = await Promise.all([countQ(query(collection(db, 'posts'), where('authorId', '==', uid), ...(self || state === 'accepted' ? [] : [where('isPrivate', '==', false)]))).catch(() => 0), countQ(query(collection(db, 'follows'), where('followingId', '==', uid), where('status', '==', 'accepted'))).catch(() => 0), countQ(query(collection(db, 'follows'), where('followerId', '==', uid), where('status', '==', 'accepted'))).catch(() => 0)]); if (!alive()) return;
+  const locked = u.isPrivate && !self && state !== 'accepted';
+  const actions = self ? '<button class="btn" id="pedit">Edit profile</button> <a class="btn" href="#/settings">Settings</a>' : iBlock ? '<button class="btn danger" id="pblock">Unblock</button>' : `<button class="btn ${state === 'none' ? 'primary' : ''}" id="pfollow">${state === 'accepted' ? 'Following' : state === 'pending' ? 'Requested' : 'Follow'}</button> <a class="btn" href="#/messages/${esc(u.username)}">Message</a> <button class="btn small danger" id="pblock">Block</button>`;
+  v.innerHTML = `<div class="phead">${avatar(u, 'l')}<div style="flex:1;min-width:200px"><h1 class="title" style="margin:0 0 6px">${esc(u.username)} ${u.isPrivate ? '🔒' : ''}</h1><div class="pstats"><div><b>${nPosts}</b>posts</div><div><b>${nFers}</b>followers</div><div><b>${nFing}</b>following</div></div></div></div><p style="white-space:pre-wrap;margin:0 0 12px">${esc(u.bio || '')}</p><div>${actions}</div><div class="ptabs"><button class="on" data-t="all">Posts</button><button data-t="reel">Reels</button></div><div id="pg"></div>`;
+  const pf = $('#pfollow'); if (pf) pf.onclick = async () => { pf.disabled = true; try { if (state === 'none') { await setDoc(doc(db, 'follows', S.uid + '_' + uid), { followerId: S.uid, followingId: uid, status: u.isPrivate ? 'pending' : 'accepted', createdAt: serverTimestamp() }); (u.isPrivate ? S.pending : S.following).add(uid); toast(u.isPrivate ? 'Follow request sent.' : 'Following.', 'ok'); } else { await deleteDoc(doc(db, 'follows', S.uid + '_' + uid)); S.following.delete(uid); S.pending.delete(uid); } route(); } catch (e) { toast(errText(e), 'error'); pf.disabled = false; } };
+  const pb = $('#pblock'); if (pb) pb.onclick = async () => { pb.disabled = true; try { if (iBlock) { await deleteDoc(doc(db, 'blocks', S.uid + '_' + uid)); S.blocked.delete(uid); toast('Unblocked.', 'ok'); } else { if (!confirm(`Block ${u.username}? They will not be able to follow or message you.`)) { pb.disabled = false; return; } const b = writeBatch(db); b.set(doc(db, 'blocks', S.uid + '_' + uid), { blockerId: S.uid, blockedId: uid, createdAt: serverTimestamp() }); for (const k of [S.uid + '_' + uid, uid + '_' + S.uid]) if ((await getDoc(doc(db, 'follows', k))).exists()) b.delete(doc(db, 'follows', k)); await b.commit(); S.blocked.add(uid); S.following.delete(uid); S.pending.delete(uid); toast('Blocked.', 'ok'); } route(); } catch (e) { toast(errText(e), 'error'); pb.disabled = false; } };
+  if ($('#pedit')) $('#pedit').onclick = () => editProfile();
+  if (iBlock) { $('#pg').innerHTML = '<div class="state"><h3>You blocked this account</h3></div>'; return; }
+  if (locked) { $('#pg').innerHTML = '<div class="state"><h3>This account is private</h3><p>Follow this account to see their photos and reels.</p></div>'; return; }
+  const c = [where('authorId', '==', uid)]; if (!(self || state === 'accepted')) c.push(where('isPrivate', '==', false));
+  const s = await getDocs(query(collection(db, 'posts'), ...c, orderBy('createdAt', 'desc'), limit(60))); if (!alive()) return; const ps = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+  const draw = (t) => { const l = ps.filter((p) => t === 'all' || p.mediaType === t); $('#pg').innerHTML = l.length ? `<div class="pgrid">${l.map(gridItem).join('')}</div>` : `<div class="state"><h3>No ${t === 'all' ? 'posts' : 'reels'} yet</h3></div>`; };
+  draw('all'); $$('.ptabs button').forEach((b) => (b.onclick = () => { $$('.ptabs button').forEach((x) => x.classList.toggle('on', x === b)); draw(b.dataset.t); }));
+}
+function editProfile() {
+  openModal(`<div class="panel"><h2>Edit profile</h2><div class="field" style="align-items:center">${avatar(S.me, 'l')}<input type="file" id="epf" accept="image/jpeg,image/png,image/webp" style="margin-top:8px"></div><div class="field"><label>Bio (max 150)</label><textarea class="input" id="epb" maxlength="150">${esc(S.me.bio || '')}</textarea></div><p class="err" id="epe"></p><button class="btn primary" id="eps">Save</button></div>`);
+  $('#eps').onclick = async () => { const b = $('#eps'); b.disabled = true; b.textContent = 'Saving…'; try { const upd = { bio: $('#epb').value.trim().slice(0, 150) }; const f = $('#epf').files[0]; if (f) { if (!/^image\//.test(f.type)) throw new Error('Choose an image.'); const blob = await resizeImage(f, 512), r = sref(storage, `avatars/${S.uid}/avatar-${Date.now()}.jpg`); await new Promise((res, rej) => { const t = uploadBytesResumable(r, blob, { contentType: 'image/jpeg' }); t.on('state_changed', null, rej, res); }); upd.profileImageUrl = await getDownloadURL(r); } await updateDoc(doc(db, 'users', S.uid), upd); Object.assign(S.me, upd); userCache.delete(S.uid); closeModal(); toast('Profile updated.', 'ok'); route(); } catch (e) { $('#epe').textContent = errText(e); b.disabled = false; b.textContent = 'Save'; } };
+}
+
+// --------------------------------------------------------------- messages
+function viewConvList(alive) {
+  const v = $('#view'); v.innerHTML = '<h1 class="title">Messages</h1><form class="sendrow" id="newm" style="margin:0 0 12px"><input class="input" id="newu" placeholder="Start chat: enter a username" autocomplete="off"><button class="btn primary" type="submit">Chat</button></form><p class="err" id="newe"></p><div id="convs"></div>';
+  $('#newm').onsubmit = async (e) => { e.preventDefault(); const n = $('#newu').value.trim().toLowerCase().replace(/^@/, ''); if (!n) return; try { const s = await getDoc(doc(db, 'usernames', n)); if (!s.exists()) { $('#newe').textContent = 'User not found.'; return; } location.hash = '#/messages/' + n; } catch (x) { $('#newe').textContent = errText(x); } };
+  const draw = async () => { if (!alive()) return; const list = S.convs.filter((c) => !hidden(c.participants.find((p) => p !== S.uid))); const us = await Promise.all(list.map((c) => getUser(c.participants.find((p) => p !== S.uid)))); if (!alive()) return; $('#convs').innerHTML = list.length ? list.map((c, i) => `<a class="row" href="#/messages/${esc(us[i].username)}">${avatar(us[i])}<div class="sp"><b>${esc(us[i].username)}</b> ${isUnread(c) ? '<span class="badge">new</span>' : ''}<div class="sub">${c.lastSenderId === S.uid ? 'You: ' : ''}${esc(c.lastMessage)}</div></div><span class="hint">${ago(c.lastAt)}</span></a>`).join('') : '<div class="state"><h3>No conversations yet</h3><p>Open someone\'s profile and tap Message, or type a username above.</p></div>'; };
+  S.onConvs = draw; draw();
+}
+async function viewThread(username, alive) {
+  const v = $('#view'), un = await getDoc(doc(db, 'usernames', username)); if (!alive()) return; if (!un.exists()) { v.innerHTML = '<div class="state"><h3>User not found</h3></div>'; return; }
+  const uid = un.data().uid; if (uid === S.uid) { location.hash = '#/messages'; return; } const u = await getUser(uid), cid = convId(S.uid, uid), blocked = hidden(uid); if (!alive()) return;
+  v.innerHTML = `<div class="row" style="border:0"><a href="#/messages" style="font-size:22px">←</a><a href="#/u/${esc(u.username)}" style="display:flex;gap:10px;align-items:center">${avatar(u)}<b>${esc(u.username)}</b></a></div><div class="bubbles" id="bub"></div>${blocked ? '<p class="hint" style="margin-top:10px">You cannot message this account.</p>' : '<form class="sendrow" id="sf"><input class="input" id="sm" maxlength="2000" placeholder="Message…" autocomplete="off" required><button class="btn primary" type="submit">Send</button></form>'}`;
+  const unsub = onSnapshot(query(collection(db, 'conversations', cid, 'messages'), orderBy('createdAt', 'asc'), limitToLast(100)), (snap) => { if (!alive()) return; const box = $('#bub'); if (!box) return; const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80; box.innerHTML = snap.docs.length ? snap.docs.map((d) => { const m = d.data(); return `<div class="bub ${m.senderId === S.uid ? 'me' : 'th'}">${esc(m.content)}<small>${clock(m.createdAt)}</small></div>`; }).join('') : '<p class="hint" style="margin:auto">Say hi 👋</p>'; if (atBottom || snap.metadata.fromCache === false) box.scrollTop = box.scrollHeight; markSeen(cid); }, (e) => { const b = $('#bub'); if (b) b.innerHTML = `<p class="err">${linkify(errText(e))}</p>`; });
+  cleanups.push(unsub);
+  const sf = $('#sf'); if (sf) sf.onsubmit = async (e) => { e.preventDefault(); const inp = $('#sm'), text = inp.value.trim(); if (!text) return; inp.value = ''; try { const b = writeBatch(db); b.set(doc(db, 'conversations', cid), { participants: [S.uid, uid].sort(), lastMessage: text.slice(0, 200), lastSenderId: S.uid, lastAt: serverTimestamp() }); b.set(doc(collection(db, 'conversations', cid, 'messages')), { senderId: S.uid, recipientId: uid, content: text, createdAt: serverTimestamp() }); await b.commit(); } catch (x) { inp.value = text; toast(errText(x), 'error'); } };
+}
+
+// --------------------------------------------------------------- settings
+async function viewSettings(alive) {
+  const v = $('#view'), st = S.settings;
+  v.innerHTML = `<h1 class="title">Settings</h1><div class="panel"><h2>Account</h2><p class="hint" style="margin-top:-6px">Logged in as <b>@${esc(S.me.username)}</b></p>
+  <div class="switch"><div><b>Private account</b><div class="hint">Only approved followers can see your posts.</div></div><input type="checkbox" id="sp" ${st.isPrivateAccount ? 'checked' : ''}></div>
+  <div class="switch"><div><b>Message notifications</b><div class="hint">Browser notification for new messages when this tab is in the background.</div></div><input type="checkbox" id="sn" ${st.notificationsEnabled ? 'checked' : ''}></div>
+  <div class="switch" style="border:0"><div><b>Theme</b></div><select class="input" id="sth" style="width:auto"><option value="dark" ${st.theme !== 'light' ? 'selected' : ''}>Dark</option><option value="light" ${st.theme === 'light' ? 'selected' : ''}>Light</option></select></div></div>
+  <div class="panel"><h2>Follow requests</h2><div id="reqs"><p class="hint">Loading…</p></div></div><div class="panel"><h2>Blocked accounts</h2><div id="blk"></div></div>
+  <button class="btn danger" id="lo">Log out</button>`;
+  const save = async (patch, toastMsg) => { const next = { ...S.settings, ...patch }; try { await setDoc(doc(db, 'settings', S.uid), { email: auth.currentUser.email, isPrivateAccount: !!next.isPrivateAccount, notificationsEnabled: !!next.notificationsEnabled, theme: next.theme === 'light' ? 'light' : 'dark' }); S.settings = next; applyTheme(); if (toastMsg) toast(toastMsg, 'ok'); return true; } catch (e) { toast(errText(e), 'error'); return false; } };
+  $('#sth').onchange = (e) => save({ theme: e.target.value }, 'Theme saved.');
+  $('#sn').onchange = async (e) => { if (e.target.checked && 'Notification' in window && Notification.permission !== 'granted') { const p = await Notification.requestPermission(); if (p !== 'granted') { e.target.checked = false; toast('Notifications are blocked in your browser settings.', 'error'); return; } } if (e.target.checked && !('Notification' in window)) { e.target.checked = false; toast('This browser does not support notifications.', 'error'); return; } if (!(await save({ notificationsEnabled: e.target.checked }, 'Saved.'))) e.target.checked = !e.target.checked; };
+  $('#sp').onchange = async (e) => { const on = e.target.checked; e.target.disabled = true; try { if (!(await save({ isPrivateAccount: on }))) { e.target.checked = !on; return; } await updateDoc(doc(db, 'users', S.uid), { isPrivate: on }); S.me.isPrivate = on; userCache.delete(S.uid); const ps = await getDocs(query(collection(db, 'posts'), where('authorId', '==', S.uid))); for (let i = 0; i < ps.docs.length; i += 400) { const b = writeBatch(db); ps.docs.slice(i, i + 400).forEach((d) => b.update(d.ref, { isPrivate: on })); await b.commit(); } toast(on ? 'Account is now private.' : 'Account is now public.', 'ok'); } catch (x) { toast(errText(x), 'error'); e.target.checked = !on; } e.target.disabled = false; };
+  $('#lo').onclick = async () => { await signOut(auth); location.hash = '#/'; };
+  // requests + blocked
+  try { const r = await getDocs(query(collection(db, 'follows'), where('followingId', '==', S.uid), where('status', '==', 'pending'))); if (!alive()) return; const us = await Promise.all(r.docs.map((d) => getUser(d.data().followerId)));
+    $('#reqs').innerHTML = r.docs.length ? r.docs.map((d, i) => `<div class="row" data-f="${d.id}">${avatar(us[i])}<div class="sp"><b>${esc(us[i].username)}</b></div><button class="btn small primary" data-ok>Accept</button><button class="btn small" data-no>Decline</button></div>`).join('') : '<p class="hint">No pending requests.</p>';
+    $('#reqs').onclick = async (e) => { const row = e.target.closest('[data-f]'); if (!row) return; try { if (e.target.closest('[data-ok]')) await updateDoc(doc(db, 'follows', row.dataset.f), { status: 'accepted' }); else if (e.target.closest('[data-no]')) await deleteDoc(doc(db, 'follows', row.dataset.f)); else return; row.remove(); toast('Done.', 'ok'); } catch (x) { toast(errText(x), 'error'); } };
+  } catch (e) { $('#reqs').innerHTML = `<p class="err">${linkify(errText(e))}</p>`; }
+  const bl = [...S.blocked], bu = await Promise.all(bl.map(getUser)); if (!alive()) return;
+  $('#blk').innerHTML = bl.length ? bu.map((u) => `<div class="row" data-u="${u.id}">${avatar(u)}<div class="sp"><b>${esc(u.username)}</b></div><button class="btn small">Unblock</button></div>`).join('') : '<p class="hint">You have not blocked anyone.</p>';
+  $('#blk').onclick = async (e) => { const row = e.target.closest('[data-u]'); if (!row || !e.target.closest('button')) return; try { await deleteDoc(doc(db, 'blocks', S.uid + '_' + row.dataset.u)); S.blocked.delete(row.dataset.u); row.remove(); toast('Unblocked.', 'ok'); } catch (x) { toast(errText(x), 'error'); } };
+}
+
+</script>
+</body>
+</html>
